@@ -259,7 +259,7 @@ export default function HomePage() {
         return;
       }
 
-      const targetWidth = 320;
+      const targetWidth = 480;
       const targetHeight = Math.max(1, Math.round(targetWidth * video.videoHeight / video.videoWidth));
       if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
         canvas.width = targetWidth;
@@ -277,7 +277,7 @@ export default function HomePage() {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            image_base64: canvas.toDataURL("image/jpeg", 0.68),
+            image_base64: canvas.toDataURL("image/jpeg", 0.9),
             timestamp: performance.now() / 1000
           })
         });
