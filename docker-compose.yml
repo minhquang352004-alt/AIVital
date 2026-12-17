@@ -46,6 +46,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/aivitals
       DB_POOL_MAX: ${DB_POOL_MAX:-10}
       AIVITALS_ENGINE_URL: http://engine:8000
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       NODE_ENV: production
     depends_on:
       postgres:

@@ -192,6 +192,7 @@ Truy cập ứng dụng tại **`http://localhost:3000`** và kiểm tra kết n
 | **Frontend** | `DATABASE_URL` | Có | Chuỗi kết nối PostgreSQL (`postgresql://user:pass@host:5432/aivitals`) |
 | **Frontend** | `DB_POOL_MAX` | Không | `10` — Số kết nối tối đa trong pool |
 | **Frontend** | `AIVITALS_ENGINE_URL` | Không | `http://127.0.0.1:8000` (Docker dùng `http://engine:8000`) |
+| **Frontend** | `COOKIE_SECURE` | Không | `false` khi chạy HTTP local/Docker; đặt `true` khi deploy HTTPS |
 | **Engine** | `OPENAI_API_KEY` | Không | Key OpenAI server-side (bỏ trống thì tính năng AI báo cáo/chat ở chế độ tắt an toàn) |
 | **Engine** | `OPENAI_MODEL` | Không | `gpt-5.4-nano` |
 | **Engine** | `OPENAI_BASE_URL` | Không | Custom base URL tương thích OpenAI (nếu có) |

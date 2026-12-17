@@ -75,10 +75,12 @@ export async function POST(request: Request, context: Context) {
   const quality = payload.data.result
     ? Math.round((payload.data.quality_sqi ?? 0) * 100)
     : null;
+  const targetFullWindowSec = 30;
+  let finalized = false;
 
   if (payload.data.result) {
-    const hasAcceptedVital = heartRate?.value !== undefined && heartRate?.value !== null;
-    if (!hasAcceptedVital) {
+    const hasHeartRate = heartRate?.value !== undefined && heartRate?.value !== null;
+    if (!hasHeartRate) {
       return NextResponse.json({
         frame_status: "LOW_QUALITY",
         quality_sqi: payload.data.quality_sqi,
@@ -88,14 +90,23 @@ export async function POST(request: Request, context: Context) {
         rejected: true
       });
     }
-    await updateMeasurement(sessionId, measurementId, {
-      status: "COMPLETED",
-      state: "RESULT_READY",
-      heart_rate: heartRate?.value ?? null,
-      respiration_rate: respiration?.value ?? null,
-      hrv_rmssd: hrv?.value ?? null,
-      quality_score: quality
-    });
+    const hasRespiration = respiration?.value !== undefined && respiration?.value !== null;
+    const hasHrv = hrv?.value !== undefined && hrv?.value !== null;
+    const shouldFinalize = (hasRespiration && hasHrv) || (payload.data.progress ?? 0) >= targetFullWindowSec;
+
+    if (shouldFinalize) {
+      await updateMeasurement(sessionId, measurementId, {
+        status: "COMPLETED",
+        state: "RESULT_READY",
+        heart_rate: heartRate?.value ?? null,
+        respiration_rate: respiration?.value ?? null,
+        hrv_rmssd: hrv?.value ?? null,
+        quality_score: quality
+      });
+      finalized = true;
+    } else if (measurement.state !== "QUALITY_CHECK") {
+      await updateMeasurement(sessionId, measurementId, { state: "QUALITY_CHECK" });
+    }
   } else {
     const nextState = payload.data.frame_status === "FACE_LOST" ? "FACE_SEARCH" : "SIGNAL_ACQUIRING";
     if (measurement.state !== nextState) {
@@ -108,7 +119,7 @@ export async function POST(request: Request, context: Context) {
     quality_sqi: payload.data.quality_sqi,
     warnings: payload.data.warnings,
     progress: payload.data.progress,
-    result_ready: Boolean(heartRate?.value),
+    result_ready: finalized,
     quality_state: payload.data.quality_state,
     quality_reasons: payload.data.quality_reasons,
     heart_rate: heartRate?.value ?? null,

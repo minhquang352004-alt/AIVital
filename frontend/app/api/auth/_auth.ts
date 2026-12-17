@@ -5,6 +5,7 @@ import { Pool, type QueryResultRow } from "pg";
 
 const COOKIE_NAME = "aivitals_session";
 const SESSION_DAYS = 7;
+const isSecureCookie = process.env.COOKIE_SECURE === "true";
 const globalForDb = globalThis as typeof globalThis & { aivitalsPool?: Pool };
 
 function pool() {
@@ -27,7 +28,7 @@ export async function createAuthSession(userId: string) {
     "INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES ($1, $2, now() + interval '7 days')",
     [userId, hashToken(token)]
   );
-  (await cookies()).set(COOKIE_NAME, token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: SESSION_DAYS * 24 * 60 * 60 });
+  (await cookies()).set(COOKIE_NAME, token, { httpOnly: true, secure: isSecureCookie, sameSite: "lax", path: "/", maxAge: SESSION_DAYS * 24 * 60 * 60 });
 }
 
 export async function getAuthenticatedUser() {
@@ -46,7 +47,7 @@ export async function revokeAuthSession() {
   const cookieStore = await cookies();
   const token = cookieStore.get(COOKIE_NAME)?.value;
   if (token) await pool().query("UPDATE auth_sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL", [hashToken(token)]);
-  cookieStore.set(COOKIE_NAME, "", { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: 0 });
+  cookieStore.set(COOKIE_NAME, "", { httpOnly: true, secure: isSecureCookie, sameSite: "lax", path: "/", maxAge: 0 });
 }
 
 export async function findUserByEmail(email: string) {

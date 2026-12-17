@@ -161,7 +161,7 @@ export default function HomePage() {
       setErrorMessage(
         "Chưa thu được kết quả thật đủ chất lượng. Giữ khuôn mặt, đủ ánh sáng và không di chuyển, sau đó đo lại."
       );
-    }, 45_000);
+    }, 60_000);
 
     const canvas = document.createElement("canvas");
     const targetFrameIntervalMs = 50;
@@ -224,7 +224,7 @@ export default function HomePage() {
             : payload.frame_status === "LOW_QUALITY"
               ? "Chất lượng tín hiệu đang thấp"
               : payload.progress
-                ? `Đang tích lũy tín hiệu (${Math.round(payload.progress)} giây)`
+                ? `Đang tích lũy tín hiệu (${Math.min(30, Math.round(payload.progress))}/30 giây)`
                 : "Đang thu tín hiệu"
         );
         if (payload.quality_sqi !== undefined) {
@@ -404,12 +404,17 @@ export default function HomePage() {
   };
 
   const startMeasurement = async () => {
+    if (!authLoading && !authUser) {
+      window.location.href = "/login";
+      return;
+    }
     setScreen("measurement");
     setHasResult(false);
     const initialMetrics = { heartRate: 0, respirationRate: 0, hrvRmssd: 0, qualityScore: 0 };
     liveMetricsRef.current = initialMetrics;
     setLiveMetrics(initialMetrics);
     setDetectorError("");
+    setErrorMessage("");
     setDetectionBox(null);
     try {
       const sessionResponse = await fetch("/api/v0/sessions", {
@@ -417,6 +422,10 @@ export default function HomePage() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ consent: { accepted: true, policy_version: "2026-09-01" } })
       });
+      if (sessionResponse.status === 401) {
+        window.location.href = "/login";
+        return;
+      }
       if (!sessionResponse.ok) throw new Error("session");
       const { session } = (await sessionResponse.json()) as { session: { id: string } };
       sessionIdRef.current = session.id;
@@ -511,15 +520,37 @@ export default function HomePage() {
     return () => window.clearInterval(timer);
   }, [measurementState]);
 
+  const resolveMeasurementId = useCallback(async (): Promise<{ id: string | null; error?: string }> => {
+    if (measurementIdRef.current) return { id: measurementIdRef.current };
+    const response = await fetch("/api/v0/history?page=1&page_size=1");
+    if (response.status === 401) {
+      return { id: null, error: "Vui lòng đăng nhập để xem báo cáo và trò chuyện với AI." };
+    }
+    if (!response.ok) {
+      return { id: null, error: "Không thể tải phiên đo gần nhất." };
+    }
+    const payload = (await response.json()) as { items?: HistoryItem[] };
+    const latest = payload.items?.[0];
+    if (!latest) {
+      return { id: null, error: "Bạn chưa có phiên đo hoàn tất nào. Hãy thực hiện một phiên đo trước." };
+    }
+    measurementIdRef.current = latest.id;
+    return { id: latest.id };
+  }, []);
+
   const generateReport = useCallback(async () => {
-    if (!measurementIdRef.current) return;
     setAiLoading(true);
     setReportText("");
     try {
+      const resolved = await resolveMeasurementId();
+      if (!resolved.id) {
+        setReportText(resolved.error || "Chưa có phiên đo nào để tạo báo cáo.");
+        return;
+      }
       const response = await fetch("/api/v0/reports", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ measurement_id: measurementIdRef.current })
+        body: JSON.stringify({ measurement_id: resolved.id })
       });
       const payload = await response.json() as { report?: { summary?: string }; error?: { message?: string } };
       if (!response.ok) throw new Error(payload.error?.message || "Không thể tạo báo cáo");
@@ -529,17 +560,22 @@ export default function HomePage() {
     } finally {
       setAiLoading(false);
     }
-  }, []);
+  }, [resolveMeasurementId]);
 
   const sendChat = useCallback(async () => {
-    if (!measurementIdRef.current || !chatQuestion.trim()) return;
+    if (!chatQuestion.trim()) return;
     setAiLoading(true);
     setChatAnswer("");
     try {
+      const resolved = await resolveMeasurementId();
+      if (!resolved.id) {
+        setChatAnswer(resolved.error || "Chưa có phiên đo nào để đặt câu hỏi.");
+        return;
+      }
       const response = await fetch("/api/v0/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ measurement_id: measurementIdRef.current, question: chatQuestion })
+        body: JSON.stringify({ measurement_id: resolved.id, question: chatQuestion })
       });
       const payload = await response.json() as { answer?: string; error?: { message?: string } };
       if (!response.ok) throw new Error(payload.error?.message || "Không thể tạo phản hồi");
@@ -549,7 +585,7 @@ export default function HomePage() {
     } finally {
       setAiLoading(false);
     }
-  }, [chatQuestion]);
+  }, [chatQuestion, resolveMeasurementId]);
 
   const status = stateLabels[measurementState];
   const stateIndex = measurementState === "IDLE" || measurementState === "CAMERA_PERMISSION" ? -1 : flow.indexOf(measurementState);
@@ -608,7 +644,7 @@ export default function HomePage() {
 
       {screen === "result" && <section className="page result-page"><div className="section-heading"><div><span className="eyebrow">KẾT QUẢ PHIÊN ĐO · HÔM NAY</span><h2>Chỉ số của bạn</h2></div><button className="text-button" onClick={startMeasurement}>Đo lại</button></div><div className="result-grid"><div className="result-main"><div className="result-value"><span>Nhịp tim</span><strong>{liveMetrics.heartRate} <small>BPM</small></strong><b>● Ổn định</b></div><div className="metric-row"><div><span>Nhịp thở</span><strong>{liveMetrics.respirationRate > 0 ? liveMetrics.respirationRate : "--"} <small>lần/phút</small></strong></div><div><span>HRV (RMSSD)</span><strong>{liveMetrics.hrvRmssd > 0 ? liveMetrics.hrvRmssd : "--"} <small>ms</small></strong></div><div><span>Chất lượng tín hiệu</span><strong>{liveMetrics.qualityScore} <small>%</small></strong></div></div><div className="result-note">Đây là kết quả tham khảo cho mục đích chăm sóc sức khỏe chủ động, không thay thế chẩn đoán y khoa.</div></div><div className="insight-card"><span className="eyebrow">GỢI Ý HÔM NAY</span><h3>Cơ thể đang ở trạng thái cân bằng.</h3><p>Hãy duy trì nhịp sinh hoạt và uống đủ nước. Đo vào cùng một thời điểm mỗi ngày để theo dõi xu hướng chính xác hơn.</p><button className="secondary-button" onClick={() => setScreen("history")}>Xem lịch sử đo →</button></div></div></section>}
 
-      {screen === "history" && <section className="page history-page"><div className="section-heading"><div><span className="eyebrow">THEO DÕI SỨC KHỎE</span><h2>Lịch sử đo</h2></div><button className="primary-button compact" onClick={startMeasurement}>Đo phiên mới <span>→</span></button></div><div className="history-card"><div className="history-header"><span>Ngày đo</span><span>Nhịp tim</span><span>Nhịp thở</span><span>Chất lượng</span><span /></div>{historyLoading && <div className="history-empty">Đang tải lịch sử đo...</div>}{historyError && <div className="history-empty">{historyError}</div>}{!historyLoading && !historyError && historyItems.length === 0 && <div className="history-empty">Chưa có phiên đo hoàn tất.</div>}{!historyLoading && !historyError && historyItems.map((item) => { const measuredAt = new Date(item.updated_at).toLocaleString("vi-VN", { dateStyle: "short", timeStyle: "short" }); return <div className="history-row" key={item.id}><span>{measuredAt}</span><strong>{item.heart_rate ?? "--"} BPM</strong><span>{item.respiration_rate ?? "--"} lần/phút</span><span className="quality">{item.quality_score ?? "--"}%</span><button className="icon-button" aria-label={`Xem phiên đo ${measuredAt}`} onClick={() => setScreen("reports")}>→</button></div>; })}</div></section>}
+      {screen === "history" && <section className="page history-page"><div className="section-heading"><div><span className="eyebrow">THEO DÕI SỨC KHỎE</span><h2>Lịch sử đo</h2></div><button className="primary-button compact" onClick={startMeasurement}>Đo phiên mới <span>→</span></button></div><div className="history-card"><div className="history-header"><span>Ngày đo</span><span>Nhịp tim</span><span>Nhịp thở</span><span>Chất lượng</span><span /></div>{historyLoading && <div className="history-empty">Đang tải lịch sử đo...</div>}{historyError && <div className="history-empty">{historyError}</div>}{!historyLoading && !historyError && historyItems.length === 0 && <div className="history-empty">Chưa có phiên đo hoàn tất.</div>}{!historyLoading && !historyError && historyItems.map((item) => { const measuredAt = new Date(item.updated_at).toLocaleString("vi-VN", { dateStyle: "short", timeStyle: "short" }); return <div className="history-row" key={item.id}><span>{measuredAt}</span><strong>{item.heart_rate ?? "--"} BPM</strong><span>{item.respiration_rate ?? "--"} lần/phút</span><span className="quality">{item.quality_score ?? "--"}%</span><button className="icon-button" aria-label={`Xem phiên đo ${measuredAt}`} onClick={() => { measurementIdRef.current = item.id; setReportText(""); setChatAnswer(""); setScreen("reports"); }}>→</button></div>; })}</div></section>}
 
       {screen === "reports" && <section className="page result-page"><div className="section-heading"><div><span className="eyebrow">AI HEALTH REPORT</span><h2>Báo cáo & trợ lý sức khỏe</h2></div></div><div className="result-grid"><div className="result-main"><button className="primary-button" onClick={() => void generateReport()} disabled={aiLoading}>{aiLoading ? "Đang tạo..." : "Tạo báo cáo từ phiên đo gần nhất"} <span>→</span></button>{reportText && <div className="result-note" aria-live="polite">{reportText}<br /><strong>Không phải chẩn đoán y khoa; vui lòng tham khảo chuyên gia y tế khi cần.</strong></div>}</div><div className="insight-card"><span className="eyebrow">CHAT SỨC KHỎE</span><textarea value={chatQuestion} onChange={(event) => setChatQuestion(event.target.value)} maxLength={500} placeholder="Hỏi về kết quả đo của bạn..." /><button className="secondary-button" onClick={() => void sendChat()} disabled={aiLoading}>Gửi câu hỏi</button>{chatAnswer && <p aria-live="polite">{chatAnswer}</p>}</div></div></section>}
     </main>
