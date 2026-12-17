@@ -90,6 +90,12 @@ class RealtimeVitalsEngine:
     def latest_result(self) -> Optional[VitalsResult]:
         return self._latest
 
+    @property
+    def buffered_seconds(self) -> float:
+        if len(self._long_buffer._timestamps) < 2:
+            return 0.0
+        return float(max(0.0, self._long_buffer._timestamps[-1] - self._long_buffer._timestamps[0]))
+
     def latest_measurement_result(self, measurement_id: str) -> dict[str, Any]:
         return to_measurement_result(self._latest, measurement_id)
 

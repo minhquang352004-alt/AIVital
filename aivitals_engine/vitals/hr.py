@@ -56,7 +56,7 @@ class HeartRateEstimator:
     def estimate(self, window: BVPWindow) -> HeartRateEstimate:
         segment = window.tail(self._config.analysis_window_seconds)
         duration = segment.duration_seconds
-        if duration < self._config.min_window_seconds:
+        if duration + 1e-6 < self._config.min_window_seconds:
             return HeartRateEstimate(bpm=None, analysed_seconds=duration, failure_reason=ComputationFailure.WINDOW_TOO_SHORT)
         if segment.sampling_rate_hz < self._config.min_sampling_rate_hz:
             return HeartRateEstimate(bpm=None, analysed_seconds=duration, failure_reason=ComputationFailure.SAMPLING_RATE_TOO_LOW)

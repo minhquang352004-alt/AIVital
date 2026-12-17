@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "result_id": "00000000-0000-0000-0000-000000000001",
   "session_id": "example-session",
-  "engine_version": "0.2.0",
+  "engine_version": "0.1.0",
   "created_at": "2026-01-01T08:00:30Z",
   "source": {
     "rppg_method": "synthetic",

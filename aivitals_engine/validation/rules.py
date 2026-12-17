@@ -44,7 +44,7 @@ class WindowDurationRule:
 
     def evaluate(self, candidate: VitalCandidate, context: ValidationContext) -> list[ValidationIssue]:
         required = self.min_window_seconds.get(candidate.code)
-        if required is None or candidate.window_duration_seconds >= required:
+        if required is None or candidate.window_duration_seconds + 1e-6 >= required:
             return []
         message = "Cửa sổ tín hiệu quá ngắn để tính chỉ số"
         return [

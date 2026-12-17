@@ -89,3 +89,8 @@ class ExplanationRequest(RequestModel):
     results: list[VitalsResult] = Field(default_factory=list, max_length=MAX_TREND_RESULTS)
     assessment: HealthAssessment | None = None
     question: str | None = Field(default=None, max_length=500)
+
+
+class RealtimeFrameRequest(RequestModel):
+    image_base64: str = Field(min_length=16, max_length=8_000_000)
+    timestamp: float | None = Field(default=None, ge=0)

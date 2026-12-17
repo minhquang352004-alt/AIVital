@@ -167,4 +167,8 @@ const { session } = await apiClient.createSession({
 });
 ```
 
-The current Next.js MVP implements session/measurement lifecycle routes with an in-memory store. PostgreSQL persistence is defined by `../db/001_week2_camera_demo.sql`; authentication, streamed frames, and a real WebSocket transport remain production work.
+The current Next.js application implements session, measurement, realtime frame
+proxy, history, report, and AI chat routes with PostgreSQL persistence through
+`pg`; run migrations `001_week2_camera_demo.sql` through
+`004_product_completion.sql` before using the routes. Authentication uses
+bcrypt password hashing and expiring HTTP-only hashed-cookie sessions.

@@ -20,7 +20,6 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from scipy.signal import find_peaks
 
 from aivitals_engine.features._base_extractor import PartialFeatureExtractor
 from aivitals_engine.features._guards import nan_mean, safe_divide, safe_stat
@@ -132,16 +131,18 @@ class MorphologyExtractor(PartialFeatureExtractor):
         post_systolic = beat.samples[local_peak:]
         if post_systolic.size < 3:
             return float("nan")
-
-        secondary_peaks, _ = find_peaks(
-            post_systolic,
-            prominence=self._cfg.aix_min_prominence,
-        )
-        if len(secondary_peaks) == 0:
+        middle = post_systolic[1:-1]
+        local_peaks = np.where(
+            (middle > post_systolic[:-2])
+            & (middle >= post_systolic[2:])
+            & (middle - np.minimum(post_systolic[:-2], post_systolic[2:])
+               >= self._cfg.aix_min_prominence)
+        )[0] + 1
+        if local_peaks.size == 0:
             return float("nan")
 
         p1 = float(beat.samples[local_peak])
-        p2 = float(post_systolic[secondary_peaks[0]])
+        p2 = float(post_systolic[local_peaks[0]])
         return safe_divide(p2 - p1, p1, epsilon=self._cfg.epsilon)
 
     def _apg_aging_index(self, beat: SingleBeat) -> float:

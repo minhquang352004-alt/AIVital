@@ -1,14 +1,19 @@
 from dataclasses import asdict
+import base64
+import cv2
+import numpy as np
+import logging
 
 from fastapi import APIRouter, Depends, Request
 
 from aivitals_engine.api.container import ServiceContainer
 from aivitals_engine.api.errors import ResourceNotFoundError
 from aivitals_engine.api.responses import success_response
-from aivitals_engine.api.schemas import BVPWindowRequest, ExplanationRequest, ValidationCheckRequest
+from aivitals_engine.api.schemas import BVPWindowRequest, ExplanationRequest, RealtimeFrameRequest, ValidationCheckRequest
 from aivitals_engine.contracts.result import VitalsResult
 from aivitals_engine.explanation.payload import ExplanationKind
 from aivitals_engine.health.assessment import HealthAssessment
+from aivitals_engine.integration.realtime_vitals import RealtimeVitalsEngine
 from aivitals_engine.models.blood_pressure.interface import BloodPressureEstimate
 from aivitals_engine.models.registry import ModelKind, ModelStatus
 from aivitals_engine.quality.measurement_state import export_state_contract
@@ -17,6 +22,7 @@ from aivitals_engine.version import ENGINE_NAME, ENGINE_VERSION
 
 router = APIRouter()
 validator = VitalValidator()
+logger = logging.getLogger("aivitals_engine.realtime")
 
 
 def get_container(request: Request) -> ServiceContainer:
@@ -62,9 +68,69 @@ def compute_vitals(body: BVPWindowRequest, container: ServiceContainer = Depends
 
 @router.delete("/vitals/sessions/{session_id}")
 def reset_vitals_session(session_id: str, container: ServiceContainer = Depends(get_container)):
-    if not container.vitals_service.reset_session(session_id):
+    removed_vitals = container.vitals_service.reset_session(session_id)
+    removed_realtime = False
+    with container.realtime_lock:
+        removed_realtime = container.realtime_engines.pop(session_id, None) is not None
+    if not removed_vitals and not removed_realtime:
         raise ResourceNotFoundError(f"Không tìm thấy phiên đo {session_id}")
     return success_response({"session_id": session_id}, "Đã xóa trạng thái phiên đo")
+
+
+@router.post("/realtime/{session_id}/frames")
+def process_realtime_frame(
+    session_id: str,
+    body: RealtimeFrameRequest,
+    container: ServiceContainer = Depends(get_container),
+):
+    try:
+        encoded = body.image_base64.split(",", 1)[-1]
+        frame_bytes = base64.b64decode(encoded, validate=True)
+        frame = cv2.imdecode(np.frombuffer(frame_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception as exception:
+        raise ValueError("Không thể giải mã frame camera") from exception
+    if frame is None:
+        raise ValueError("Frame camera không hợp lệ")
+
+    with container.realtime_lock:
+        engine = container.realtime_engines.get(session_id)
+        if engine is None:
+            engine = RealtimeVitalsEngine(session_id=session_id)
+            container.realtime_engines[session_id] = engine
+        update = engine.process_frame(frame, body.timestamp)
+        progress_seconds = round(
+            update.window_seconds if update.window_seconds > 0 else engine.buffered_seconds,
+            2,
+        )
+
+    result = None
+    if update.vitals is not None:
+        result = update.vitals.model_dump(mode="json")
+    heart_value = None
+    if result is not None:
+        for vital in result.get("vitals", []):
+            if vital.get("code") == "heart_rate":
+                heart_value = vital.get("value")
+                break
+    logger.info(
+        "realtime session=%s status=%s sqi=%.3f progress=%.3f hr=%s reasons=%s",
+        session_id,
+        update.frame.status,
+        update.frame.quality_sqi,
+        progress_seconds,
+        heart_value,
+        list(getattr(update.frame, "quality_reasons", []) or []),
+    )
+    data = {
+        "frame_status": update.frame.status,
+        "quality_sqi": update.frame.quality_sqi,
+        "progress": progress_seconds,
+        "warnings": list(update.frame.warnings or []),
+        "quality_state": getattr(update.frame, "quality_state", None),
+        "quality_reasons": list(getattr(update.frame, "quality_reasons", []) or []),
+        "result": result,
+    }
+    return success_response(data, "Đã xử lý frame realtime")
 
 
 @router.post("/validation/check")
