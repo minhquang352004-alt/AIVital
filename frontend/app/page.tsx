@@ -52,6 +52,33 @@ const flow: MeasurementState[] = [
   "RESULT_READY"
 ];
 
+const MEASUREMENT_DURATION_SEC = 30;
+
+const qualityReasonLabels: Record<string, string> = {
+  TOO_DARK: "Thiếu ánh sáng",
+  TOO_BRIGHT: "Ánh sáng quá chói",
+  LIGHT_UNSTABLE: "Ánh sáng không ổn định",
+  MOTION_HIGH: "Khuôn mặt đang di chuyển",
+  HIGH_MOTION: "Khuôn mặt đang di chuyển",
+  FACE_TOO_SMALL: "Đưa mặt gần camera hơn",
+  FACE_NOT_FOUND: "Không thấy khuôn mặt",
+  LOW_FPS: "FPS camera thấp",
+  LOW_SNR: "Tín hiệu nhiễu (SNR thấp)",
+  NOT_PERIODIC: "Sóng mạch chưa ổn định",
+  ROI_DISAGREE: "Tín hiệu trán/má chưa đồng đều",
+  HIGH_ARTIFACT: "Nhiễu chuyển động/ánh sáng",
+  WINDOW_TOO_SHORT: "Đang tích lũy tín hiệu"
+};
+
+function formatQualityHints(reasons?: string[], warnings?: string[]): string {
+  const combined = [...(reasons ?? []), ...(warnings ?? [])].filter((code) => code !== "WINDOW_TOO_SHORT");
+  const unique = Array.from(new Set(combined));
+  return unique
+    .slice(0, 2)
+    .map((code) => qualityReasonLabels[code] ?? code)
+    .join(", ");
+}
+
 export default function HomePage() {
   const [screen, setScreen] = useState<Screen>("consent");
   const [measurementState, setMeasurementState] = useState<MeasurementState>("IDLE");
@@ -68,7 +95,11 @@ export default function HomePage() {
   const [chatQuestion, setChatQuestion] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
   const [frameStatus, setFrameStatus] = useState("");
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(MEASUREMENT_DURATION_SEC);
+  const [measurementTimedOut, setMeasurementTimedOut] = useState(false);
   const measurementTimeoutRef = useRef<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const lastQualityHintRef = useRef("");
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [liveMetrics, setLiveMetrics] = useState<LiveMetrics>({ heartRate: 0, respirationRate: 0, hrvRmssd: 0, qualityScore: 0 });
@@ -124,6 +155,10 @@ export default function HomePage() {
       window.clearTimeout(measurementTimeoutRef.current);
       measurementTimeoutRef.current = null;
     }
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
     detectorRef.current?.close();
     detectorRef.current = null;
     faceHitsRef.current = 0;
@@ -141,27 +176,73 @@ export default function HomePage() {
       window.clearTimeout(metricsTimerRef.current);
       metricsTimerRef.current = null;
     }
-    pipelineActiveRef.current = true;
-    setErrorMessage("");
-    setMeasurementState("SIGNAL_ACQUIRING");
-    setFrameStatus("Đang thu và kiểm tra khung hình");
-    liveSqiSamplesRef.current = [];
     if (measurementTimeoutRef.current !== null) {
       window.clearTimeout(measurementTimeoutRef.current);
+      measurementTimeoutRef.current = null;
     }
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    pipelineActiveRef.current = true;
+    lastQualityHintRef.current = "";
+    setMeasurementTimedOut(false);
+    setRemainingSeconds(MEASUREMENT_DURATION_SEC);
+    setErrorMessage("");
+    setMeasurementState("SIGNAL_ACQUIRING");
+    setFrameStatus(`Đang thu tín hiệu (còn ${MEASUREMENT_DURATION_SEC} giây)`);
+    liveSqiSamplesRef.current = [];
+
+    const startedWallMs = Date.now();
+    countdownTimerRef.current = window.setInterval(() => {
+      const elapsedSec = Math.floor((Date.now() - startedWallMs) / 1000);
+      const left = Math.max(0, MEASUREMENT_DURATION_SEC - elapsedSec);
+      setRemainingSeconds(left);
+    }, 500);
+
     measurementTimeoutRef.current = window.setTimeout(() => {
       pipelineActiveRef.current = false;
       if (metricsTimerRef.current !== null) {
         window.clearTimeout(metricsTimerRef.current);
         metricsTimerRef.current = null;
       }
-      setMeasurementState((current) =>
-        current === "RESULT_READY" ? current : "QUALITY_CHECK"
-      );
+      if (countdownTimerRef.current !== null) {
+        window.clearInterval(countdownTimerRef.current);
+        countdownTimerRef.current = null;
+      }
+      setRemainingSeconds(0);
+
+      const best = liveMetricsRef.current;
+      const sid = sessionIdRef.current;
+      const mid = measurementIdRef.current;
+      if (best.heartRate > 0 && sid && mid) {
+        void fetch(`/api/v0/sessions/${sid}/measurements/${mid}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            status: "COMPLETED",
+            state: "RESULT_READY",
+            heart_rate: best.heartRate,
+            respiration_rate: best.respirationRate > 0 ? best.respirationRate : null,
+            hrv_rmssd: best.hrvRmssd > 0 ? best.hrvRmssd : null,
+            quality_score: best.qualityScore
+          })
+        }).finally(() => {
+          setHasResult(true);
+          setMeasurementState("RESULT_READY");
+        });
+        return;
+      }
+
+      setMeasurementTimedOut(true);
+      setMeasurementState("IDLE");
+      const reasonSuffix = lastQualityHintRef.current
+        ? ` (${lastQualityHintRef.current})`
+        : "";
       setErrorMessage(
-        "Chưa thu được kết quả thật đủ chất lượng. Giữ khuôn mặt, đủ ánh sáng và không di chuyển, sau đó đo lại."
+        `Đã hết ${MEASUREMENT_DURATION_SEC} giây nhưng tín hiệu chưa đạt chuẩn${reasonSuffix}. Hãy tăng ánh sáng, giữ yên mặt rồi nhấn Đo lại.`
       );
-    }, 60_000);
+    }, MEASUREMENT_DURATION_SEC * 1000);
 
     const canvas = document.createElement("canvas");
     const targetFrameIntervalMs = 50;
@@ -205,6 +286,7 @@ export default function HomePage() {
           error?: { message?: string };
           frame_status?: string;
           quality_sqi?: number;
+          warnings?: string[];
           result_ready?: boolean;
           progress?: number;
           rejected?: boolean;
@@ -218,13 +300,15 @@ export default function HomePage() {
           throw new Error(payload?.error?.message || "Engine không xử lý được frame");
         }
         setErrorMessage("");
+        const hints = formatQualityHints(payload.quality_reasons, payload.warnings);
+        if (hints) lastQualityHintRef.current = hints;
         setFrameStatus(
           payload.frame_status === "FACE_LOST"
-            ? "Không nhận diện được khuôn mặt"
-            : payload.frame_status === "LOW_QUALITY"
-              ? "Chất lượng tín hiệu đang thấp"
+            ? "Không nhận diện được khuôn mặt — đưa mặt vào giữa khung"
+            : hints
+              ? `${hints} (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress ?? 0))}/${MEASUREMENT_DURATION_SEC}s)`
               : payload.progress
-                ? `Đang tích lũy tín hiệu (${Math.min(30, Math.round(payload.progress))}/30 giây)`
+                ? `Đang tích lũy tín hiệu (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress))}/${MEASUREMENT_DURATION_SEC} giây)`
                 : "Đang thu tín hiệu"
         );
         if (payload.quality_sqi !== undefined) {
@@ -273,6 +357,11 @@ export default function HomePage() {
             window.clearTimeout(measurementTimeoutRef.current);
             measurementTimeoutRef.current = null;
           }
+          if (countdownTimerRef.current !== null) {
+            window.clearInterval(countdownTimerRef.current);
+            countdownTimerRef.current = null;
+          }
+          setRemainingSeconds(0);
           setHasResult(true);
           setMeasurementState("RESULT_READY");
           return;
@@ -410,6 +499,9 @@ export default function HomePage() {
     }
     setScreen("measurement");
     setHasResult(false);
+    setMeasurementTimedOut(false);
+    setRemainingSeconds(MEASUREMENT_DURATION_SEC);
+    lastQualityHintRef.current = "";
     const initialMetrics = { heartRate: 0, respirationRate: 0, hrvRmssd: 0, qualityScore: 0 };
     liveMetricsRef.current = initialMetrics;
     setLiveMetrics(initialMetrics);
@@ -480,7 +572,13 @@ export default function HomePage() {
   }, [screen]);
 
   useEffect(() => {
-    if (!measurementIdRef.current || !sessionIdRef.current || measurementState === "RESULT_READY") return;
+    const isActiveMeasurement =
+      screen === "measurement" &&
+      !measurementTimedOut &&
+      (measurementState === "SIGNAL_ACQUIRING" ||
+        measurementState === "QUALITY_CHECK" ||
+        measurementState === "COMPUTING");
+    if (!isActiveMeasurement || !measurementIdRef.current || !sessionIdRef.current) return;
     const timer = window.setInterval(async () => {
       const response = await fetch(`/api/v0/sessions/${sessionIdRef.current}/measurements/${measurementIdRef.current}`);
       if (!response.ok) return;
@@ -514,11 +612,15 @@ export default function HomePage() {
           window.clearTimeout(measurementTimeoutRef.current);
           measurementTimeoutRef.current = null;
         }
+        if (countdownTimerRef.current !== null) {
+          window.clearInterval(countdownTimerRef.current);
+          countdownTimerRef.current = null;
+        }
         setMeasurementState("RESULT_READY");
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [measurementState]);
+  }, [measurementState, measurementTimedOut, screen]);
 
   const resolveMeasurementId = useCallback(async (): Promise<{ id: string | null; error?: string }> => {
     if (measurementIdRef.current) return { id: measurementIdRef.current };
@@ -635,9 +737,9 @@ export default function HomePage() {
             <div className="camera-panel">
               <div className="camera-frame"><video ref={videoRef} muted playsInline aria-label="Hình ảnh camera trực tiếp" /><div className="face-guide" />{detectionBox && videoWidth > 0 && videoHeight > 0 && <div className="detection-overlay" aria-label="Vùng nhận diện khuôn mặt"><div className="face-box" style={{ left: `${(detectionBox.x / videoWidth) * 100}%`, top: `${(detectionBox.y / videoHeight) * 100}%`, width: `${(detectionBox.width / videoWidth) * 100}%`, height: `${(detectionBox.height / videoHeight) * 100}%` }}><span>Khuôn mặt</span></div>{roiBoxes.map((roi) => <div className="roi-box" key={roi.label} style={{ left: `${(roi.x / videoWidth) * 100}%`, top: `${(roi.y / videoHeight) * 100}%`, width: `${(roi.width / videoWidth) * 100}%`, height: `${(roi.height / videoHeight) * 100}%` }}><span>{roi.label}</span></div>)}</div>}<div className="camera-badge">{permission === "granted" ? "● LIVE" : "○ CAMERA OFF"}</div>{permission !== "granted" && <div className="camera-overlay"><div className="camera-icon">⌁</div><strong>{permission === "denied" ? "Camera đang bị từ chối" : "Cho phép truy cập camera"}</strong><span>{permission === "error" ? errorMessage : "Camera giúp hệ thống thu tín hiệu từ khuôn mặt của bạn."}</span><button className="primary-button compact" onClick={requestCamera}>{permission === "denied" ? "Thử lại quyền camera" : "Cho phép camera"} <span>→</span></button></div>}</div>
               <div className="camera-tip">● {detectorError || errorMessage || frameStatus || status.detail}</div>
-              {(measurementState === "SIGNAL_ACQUIRING" || measurementState === "QUALITY_CHECK" || measurementState === "COMPUTING") && <div className="live-metrics" aria-live="polite"><span>BVP <strong>● LIVE</strong></span><span>HR <strong>{liveMetrics.heartRate} BPM</strong></span><span>SQI <strong>{liveMetrics.qualityScore}%</strong></span></div>}
+              {(measurementState === "SIGNAL_ACQUIRING" || measurementState === "QUALITY_CHECK" || measurementState === "COMPUTING") && <div className="live-metrics" aria-live="polite"><span>Còn <strong>{remainingSeconds}s</strong></span><span>HR <strong>{liveMetrics.heartRate > 0 ? `${liveMetrics.heartRate} BPM` : "--"}</strong></span><span>SQI <strong>{liveMetrics.qualityScore}%</strong></span></div>}
             </div>
-            <aside className="status-panel"><div className="status-top"><span className="status-dot" /><span>TRẠNG THÁI HỆ THỐNG</span></div><h3>{status.label}</h3><p>{status.detail}</p><div className="progress-track"><span style={{ width: `${Math.max(0, ((stateIndex + 1) / flow.length) * 100)}%` }} /></div><div className="state-list">{(["CAMERA_READY", "FACE_SEARCH", "FACE_LOCKED", "SIGNAL_ACQUIRING", "QUALITY_CHECK", "COMPUTING", "RESULT_READY"] as MeasurementState[]).map((item, index) => <div className={index < stateIndex ? "state-row complete" : item === measurementState ? "state-row current" : "state-row"} key={item}><span>{index < stateIndex ? "✓" : index + 1}</span><div><strong>{stateLabels[item].label}</strong><small>{stateLabels[item].detail}</small></div></div>)}</div>{hasResult && <button className="primary-button full" onClick={() => setScreen("result")}>Xem kết quả <span>→</span></button>}</aside>
+            <aside className="status-panel"><div className="status-top"><span className="status-dot" /><span>TRẠNG THÁI HỆ THỐNG</span></div><h3>{measurementTimedOut ? "Phiên đo kết thúc (chưa đủ chất lượng)" : status.label}</h3><p>{measurementTimedOut ? errorMessage : status.detail}</p><div className="progress-track"><span style={{ width: `${Math.max(0, ((stateIndex + 1) / flow.length) * 100)}%` }} /></div><div className="state-list">{(["CAMERA_READY", "FACE_SEARCH", "FACE_LOCKED", "SIGNAL_ACQUIRING", "QUALITY_CHECK", "COMPUTING", "RESULT_READY"] as MeasurementState[]).map((item, index) => <div className={index < stateIndex ? "state-row complete" : item === measurementState ? "state-row current" : "state-row"} key={item}><span>{index < stateIndex ? "✓" : index + 1}</span><div><strong>{stateLabels[item].label}</strong><small>{stateLabels[item].detail}</small></div></div>)}</div>{hasResult && <button className="primary-button full" onClick={() => setScreen("result")}>Xem kết quả <span>→</span></button>}{measurementTimedOut && <button className="primary-button full" onClick={startMeasurement}>Đo lại ngay <span>→</span></button>}</aside>
           </div>
         </section>
       )}
