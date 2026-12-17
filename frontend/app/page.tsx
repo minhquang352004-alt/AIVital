@@ -148,7 +148,7 @@ export default function HomePage() {
       detectionFrameRef.current = null;
     }
     if (metricsTimerRef.current !== null) {
-      window.clearTimeout(metricsTimerRef.current);
+      window.clearInterval(metricsTimerRef.current);
       metricsTimerRef.current = null;
     }
     if (measurementTimeoutRef.current !== null) {
@@ -173,7 +173,7 @@ export default function HomePage() {
   const startPipeline = useCallback(() => {
     pipelineActiveRef.current = false;
     if (metricsTimerRef.current !== null) {
-      window.clearTimeout(metricsTimerRef.current);
+      window.clearInterval(metricsTimerRef.current);
       metricsTimerRef.current = null;
     }
     if (measurementTimeoutRef.current !== null) {
@@ -203,7 +203,7 @@ export default function HomePage() {
     measurementTimeoutRef.current = window.setTimeout(() => {
       pipelineActiveRef.current = false;
       if (metricsTimerRef.current !== null) {
-        window.clearTimeout(metricsTimerRef.current);
+        window.clearInterval(metricsTimerRef.current);
         metricsTimerRef.current = null;
       }
       if (countdownTimerRef.current !== null) {
@@ -245,41 +245,25 @@ export default function HomePage() {
     }, MEASUREMENT_DURATION_SEC * 1000);
 
     const canvas = document.createElement("canvas");
-    const targetFrameIntervalMs = 50;
+    const captureIntervalMs = 40; // 25 FPS đều đặn
+    const batchSize = 5; // 5 frame / 1 HTTP request (~5 req/s)
+    const maxQueuedFrames = 15;
+    const frameQueue: Array<{ image_base64: string; timestamp: number }> = [];
+    let flushing = false;
 
-    const sendNextFrame = async () => {
-      if (!pipelineActiveRef.current) return;
-      const startedAt = performance.now();
-      const video = videoRef.current;
+    const flushBatch = async () => {
+      if (flushing || !pipelineActiveRef.current || frameQueue.length === 0) return;
       const sessionId = sessionIdRef.current;
       const measurementId = measurementIdRef.current;
+      if (!sessionId || !measurementId) return;
 
-      if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !sessionId || !measurementId) {
-        metricsTimerRef.current = window.setTimeout(() => void sendNextFrame(), targetFrameIntervalMs);
-        return;
-      }
-
-      const targetWidth = 480;
-      const targetHeight = Math.max(1, Math.round(targetWidth * video.videoHeight / video.videoWidth));
-      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-        canvas.width = targetWidth;
-        canvas.height = targetHeight;
-      }
-      const context = canvas.getContext("2d");
-      if (!context) {
-        metricsTimerRef.current = window.setTimeout(() => void sendNextFrame(), targetFrameIntervalMs);
-        return;
-      }
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-
+      flushing = true;
+      const batch = frameQueue.splice(0, maxQueuedFrames);
       try {
         const response = await fetch(`/api/v0/sessions/${sessionId}/measurements/${measurementId}/realtime`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            image_base64: canvas.toDataURL("image/jpeg", 0.9),
-            timestamp: performance.now() / 1000
-          })
+          body: JSON.stringify({ frames: batch })
         });
         if (!pipelineActiveRef.current) return;
         const payload = await response.json().catch(() => null) as {
@@ -289,6 +273,7 @@ export default function HomePage() {
           warnings?: string[];
           result_ready?: boolean;
           progress?: number;
+          effective_fps?: number;
           rejected?: boolean;
           heart_rate?: number | null;
           respiration_rate?: number | null;
@@ -302,13 +287,14 @@ export default function HomePage() {
         setErrorMessage("");
         const hints = formatQualityHints(payload.quality_reasons, payload.warnings);
         if (hints) lastQualityHintRef.current = hints;
+        const fpsTag = payload.effective_fps ? ` · ${Math.round(payload.effective_fps)} FPS` : "";
         setFrameStatus(
           payload.frame_status === "FACE_LOST"
             ? "Không nhận diện được khuôn mặt — đưa mặt vào giữa khung"
             : hints
-              ? `${hints} (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress ?? 0))}/${MEASUREMENT_DURATION_SEC}s)`
+              ? `${hints} (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress ?? 0))}/${MEASUREMENT_DURATION_SEC}s${fpsTag})`
               : payload.progress
-                ? `Đang tích lũy tín hiệu (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress))}/${MEASUREMENT_DURATION_SEC} giây)`
+                ? `Đang tích lũy tín hiệu (${Math.min(MEASUREMENT_DURATION_SEC, Math.round(payload.progress))}/${MEASUREMENT_DURATION_SEC} giây${fpsTag})`
                 : "Đang thu tín hiệu"
         );
         if (payload.quality_sqi !== undefined) {
@@ -350,7 +336,7 @@ export default function HomePage() {
           liveMetricsRef.current = next;
           setLiveMetrics(next);
           if (metricsTimerRef.current !== null) {
-            window.clearTimeout(metricsTimerRef.current);
+            window.clearInterval(metricsTimerRef.current);
             metricsTimerRef.current = null;
           }
           if (measurementTimeoutRef.current !== null) {
@@ -373,16 +359,38 @@ export default function HomePage() {
             ? error.message
             : "Không thể kết nối engine đo sinh hiệu. Hãy kiểm tra dịch vụ và thử lại."
         );
-      }
-
-      if (pipelineActiveRef.current) {
-        const elapsed = performance.now() - startedAt;
-        const nextDelay = Math.max(0, targetFrameIntervalMs - elapsed);
-        metricsTimerRef.current = window.setTimeout(() => void sendNextFrame(), nextDelay);
+      } finally {
+        flushing = false;
+        if (pipelineActiveRef.current && frameQueue.length >= batchSize) {
+          void flushBatch();
+        }
       }
     };
 
-    void sendNextFrame();
+    metricsTimerRef.current = window.setInterval(() => {
+      if (!pipelineActiveRef.current) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      const targetWidth = 480;
+      const targetHeight = Math.max(1, Math.round(targetWidth * video.videoHeight / video.videoWidth));
+      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+      }
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      if (frameQueue.length >= maxQueuedFrames) {
+        frameQueue.shift();
+      }
+      frameQueue.push({
+        image_base64: canvas.toDataURL("image/jpeg", 0.85),
+        timestamp: performance.now() / 1000
+      });
+      if (frameQueue.length >= batchSize && !flushing) {
+        void flushBatch();
+      }
+    }, captureIntervalMs);
   }, []);
 
   useEffect(() => {
@@ -605,7 +613,7 @@ export default function HomePage() {
         setHasResult(true);
         if (metricsTimerRef.current !== null) {
           pipelineActiveRef.current = false;
-          window.clearTimeout(metricsTimerRef.current);
+          window.clearInterval(metricsTimerRef.current);
           metricsTimerRef.current = null;
         }
         if (measurementTimeoutRef.current !== null) {

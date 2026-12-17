@@ -91,6 +91,12 @@ class ExplanationRequest(RequestModel):
     question: str | None = Field(default=None, max_length=500)
 
 
-class RealtimeFrameRequest(RequestModel):
+class RealtimeFrameItem(RequestModel):
     image_base64: str = Field(min_length=16, max_length=8_000_000)
     timestamp: float | None = Field(default=None, ge=0)
+
+
+class RealtimeFrameRequest(RequestModel):
+    image_base64: str | None = Field(default=None, min_length=16, max_length=8_000_000)
+    timestamp: float | None = Field(default=None, ge=0)
+    frames: list[RealtimeFrameItem] | None = Field(default=None, min_length=1, max_length=15)

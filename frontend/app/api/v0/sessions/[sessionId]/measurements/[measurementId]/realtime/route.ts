@@ -11,6 +11,7 @@ type RealtimeEnginePayload = {
     quality_sqi: number;
     warnings: string[];
     progress: number;
+    effective_fps?: number;
     quality_state?: "ACCEPTED" | "SUSPICIOUS" | "REJECTED";
     quality_reasons?: string[];
     result?: {
@@ -39,9 +40,32 @@ export async function POST(request: Request, context: Context) {
     return NextResponse.json({ error: { code: "MEASUREMENT_NOT_FOUND", message: "Measurement was not found" } }, { status: 404 });
   }
 
-  const body = await request.json().catch(() => null) as { image_base64?: unknown; timestamp?: unknown } | null;
-  if (!body || typeof body.image_base64 !== "string") {
-    return NextResponse.json({ error: { code: "INVALID_INPUT", message: "image_base64 is required" } }, { status: 400 });
+  const body = await request.json().catch(() => null) as {
+    image_base64?: unknown;
+    timestamp?: unknown;
+    frames?: Array<{ image_base64?: unknown; timestamp?: unknown }>;
+  } | null;
+
+  let forwardBody: Record<string, unknown>;
+  if (body && Array.isArray(body.frames) && body.frames.length > 0) {
+    const validFrames = body.frames
+      .filter((item) => item && typeof item.image_base64 === "string")
+      .slice(0, 15)
+      .map((item) => ({
+        image_base64: item.image_base64,
+        timestamp: typeof item.timestamp === "number" ? item.timestamp : undefined,
+      }));
+    if (validFrames.length === 0) {
+      return NextResponse.json({ error: { code: "INVALID_INPUT", message: "frames must contain valid image_base64 entries" } }, { status: 400 });
+    }
+    forwardBody = { frames: validFrames };
+  } else if (body && typeof body.image_base64 === "string") {
+    forwardBody = {
+      image_base64: body.image_base64,
+      timestamp: typeof body.timestamp === "number" ? body.timestamp : undefined,
+    };
+  } else {
+    return NextResponse.json({ error: { code: "INVALID_INPUT", message: "image_base64 or frames is required" } }, { status: 400 });
   }
 
   const engineUrl = process.env.AIVITALS_ENGINE_URL ?? "http://127.0.0.1:8000";
@@ -50,10 +74,7 @@ export async function POST(request: Request, context: Context) {
     engineResponse = await fetch(`${engineUrl}/api/v1/realtime/${encodeURIComponent(measurementId)}/frames`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        image_base64: body.image_base64,
-        timestamp: typeof body.timestamp === "number" ? body.timestamp : undefined
-      }),
+      body: JSON.stringify(forwardBody),
       signal: AbortSignal.timeout(10_000)
     });
   } catch {
@@ -119,6 +140,7 @@ export async function POST(request: Request, context: Context) {
     quality_sqi: payload.data.quality_sqi,
     warnings: payload.data.warnings,
     progress: payload.data.progress,
+    effective_fps: payload.data.effective_fps,
     result_ready: finalized,
     quality_state: payload.data.quality_state,
     quality_reasons: payload.data.quality_reasons,

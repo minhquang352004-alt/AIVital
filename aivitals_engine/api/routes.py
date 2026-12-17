@@ -77,35 +77,59 @@ def reset_vitals_session(session_id: str, container: ServiceContainer = Depends(
     return success_response({"session_id": session_id}, "Đã xóa trạng thái phiên đo")
 
 
-@router.post("/realtime/{session_id}/frames")
-def process_realtime_frame(
-    session_id: str,
-    body: RealtimeFrameRequest,
-    container: ServiceContainer = Depends(get_container),
-):
+def _decode_frame_base64(image_base64: str) -> np.ndarray:
     try:
-        encoded = body.image_base64.split(",", 1)[-1]
+        encoded = image_base64.split(",", 1)[-1]
         frame_bytes = base64.b64decode(encoded, validate=True)
         frame = cv2.imdecode(np.frombuffer(frame_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
     except Exception as exception:
         raise ValueError("Không thể giải mã frame camera") from exception
     if frame is None:
         raise ValueError("Frame camera không hợp lệ")
+    return frame
+
+
+@router.post("/realtime/{session_id}/frames")
+def process_realtime_frame(
+    session_id: str,
+    body: RealtimeFrameRequest,
+    container: ServiceContainer = Depends(get_container),
+):
+    items = body.frames if body.frames else (
+        [(body.image_base64, body.timestamp)] if body.image_base64 is not None else []
+    )
+    if not items:
+        raise ValueError("Cần truyền image_base64 hoặc frames")
+
+    decoded_batch: list[tuple[np.ndarray, float | None]] = []
+    for item in items:
+        if isinstance(item, tuple):
+            raw_b64, ts = item
+        else:
+            raw_b64, ts = item.image_base64, item.timestamp
+        decoded_batch.append((_decode_frame_base64(raw_b64), ts))
 
     with container.realtime_lock:
         engine = container.realtime_engines.get(session_id)
         if engine is None:
             engine = RealtimeVitalsEngine(session_id=session_id)
             container.realtime_engines[session_id] = engine
-        update = engine.process_frame(frame, body.timestamp)
+        update = None
+        latest_vitals = None
+        latest_window_seconds = 0.0
+        for frame, ts in decoded_batch:
+            update = engine.process_frame(frame, ts)
+            if update.vitals is not None:
+                latest_vitals = update.vitals
+                latest_window_seconds = update.window_seconds
+        assert update is not None
         progress_seconds = round(
-            update.window_seconds if update.window_seconds > 0 else engine.buffered_seconds,
+            latest_window_seconds if latest_window_seconds > 0 else engine.buffered_seconds,
             2,
         )
+        effective_fps = round(float(engine._pipeline.estimated_fps), 1)
 
-    result = None
-    if update.vitals is not None:
-        result = update.vitals.model_dump(mode="json")
+    result = latest_vitals.model_dump(mode="json") if latest_vitals is not None else None
     heart_value = None
     if result is not None:
         for vital in result.get("vitals", []):
@@ -113,8 +137,10 @@ def process_realtime_frame(
                 heart_value = vital.get("value")
                 break
     logger.info(
-        "realtime session=%s status=%s sqi=%.3f progress=%.3f hr=%s reasons=%s",
+        "realtime session=%s batch=%d fps=%.1f status=%s sqi=%.3f progress=%.2f hr=%s reasons=%s",
         session_id,
+        len(decoded_batch),
+        effective_fps,
         update.frame.status,
         update.frame.quality_sqi,
         progress_seconds,
@@ -125,6 +151,7 @@ def process_realtime_frame(
         "frame_status": update.frame.status,
         "quality_sqi": update.frame.quality_sqi,
         "progress": progress_seconds,
+        "effective_fps": effective_fps,
         "warnings": list(update.frame.warnings or []),
         "quality_state": getattr(update.frame, "quality_state", None),
         "quality_reasons": list(getattr(update.frame, "quality_reasons", []) or []),
